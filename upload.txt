@@ -1,0 +1,1268 @@
+// ==UserScript==
+// @name         ownCloud Bulk Folder & File Uploader — Aurora UI
+// @namespace    http://10.145.22.61/
+// @version      2.4.0
+// @description  Upload folders or individual files to ownCloud with parallel uploads, live progress, retries, desktop notifications and full-link destination support.
+// @match        http://10.145.22.61/*
+// @grant        GM_notification
+// ==/UserScript==
+
+(() => {
+  'use strict';
+
+  if (window.top !== window.self || document.getElementById('oc-bulk-uploader')) return;
+
+  const CONCURRENCY = 3;
+  const MAX_RETRIES = 3;
+  const RETRY_DELAY = 700;
+  const WEB_DAV_ROOT = '/remote.php/webdav';
+
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+  const formatBytes = bytes => {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+    return `${(bytes / (1024 ** index)).toFixed(index ? 1 : 0)} ${units[index]}`;
+  };
+
+  const formatTime = seconds => {
+    if (!Number.isFinite(seconds) || seconds < 0) return '—';
+    if (seconds < 60) return `${Math.ceil(seconds)}s`;
+    const mins = Math.floor(seconds / 60);
+    const secs = Math.ceil(seconds % 60);
+    return mins < 60 ? `${mins}m ${secs}s` : `${Math.floor(mins / 60)}h ${mins % 60}m`;
+  };
+
+  const encodePath = path => path
+    .replace(/^\/+|\/+$/g, '')
+    .split('/')
+    .filter(Boolean)
+    .map(encodeURIComponent)
+    .join('/');
+
+  function detectWebdavBase() {
+    const path = location.pathname;
+    const index = path.indexOf('/index.php/');
+    const prefix = index >= 0 ? path.slice(0, index) : '';
+    return `${location.origin}${prefix}${WEB_DAV_ROOT}`;
+  }
+
+  function detectCurrentDir() {
+    return new URLSearchParams(location.search).get('dir') || '';
+  }
+
+  // Supports plain paths, full ownCloud URLs and Markdown-style links.
+  function normalizeDestinationInput(value) {
+    let input = String(value || '').trim();
+    if (!input) return '';
+
+    const markdown = input.match(/\]\((https?:\/\/[^\s)]+)\)/i);
+    if (markdown) input = markdown[1];
+
+    input = input.replace(/\\&/g, '&');
+
+    const urlMatch = input.match(/https?:\/\/[^\s)]+/i);
+
+    if (urlMatch) {
+      let parsed;
+
+      try {
+        parsed = new URL(urlMatch[0]);
+      } catch {
+        throw new Error('The destination link is not a valid URL.');
+      }
+
+      if (parsed.origin !== location.origin) {
+        throw new Error('Use an ownCloud link from this same server.');
+      }
+
+      const dir = parsed.searchParams.get('dir');
+
+      if (dir === null) {
+        throw new Error('The ownCloud link must contain a ?dir= folder parameter.');
+      }
+
+      input = dir;
+    } else {
+      input = input.split('/').map(part => {
+        try {
+          return decodeURIComponent(part);
+        } catch {
+          return part;
+        }
+      }).join('/');
+    }
+
+    return input.replace(/^\/+|\/+$/g, '');
+  }
+
+  // Desktop notifications.
+  async function prepareNotifications() {
+    if (typeof GM_notification === 'function') return true;
+
+    if (!('Notification' in window)) return false;
+
+    if (Notification.permission === 'granted') return true;
+
+    if (Notification.permission === 'denied') return false;
+
+    try {
+      return await Notification.requestPermission() === 'granted';
+    } catch {
+      return false;
+    }
+  }
+
+  function showDesktopNotification(title, message) {
+    try {
+      if (typeof GM_notification === 'function') {
+        GM_notification({
+          title,
+          text: message,
+          timeout: 10000,
+          silent: false
+        });
+        return;
+      }
+
+      if ('Notification' in window && Notification.permission === 'granted') {
+        new Notification(title, {
+          body: message,
+          icon: `${location.origin}/favicon.ico`
+        });
+      }
+    } catch (error) {
+      console.warn('Desktop notification failed:', error);
+    }
+  }
+
+  function finishNotification(success, totalFiles, failedCount = 0) {
+    if (success) {
+      showDesktopNotification(
+        'ownCloud upload complete',
+        `Successfully uploaded ${totalFiles} file(s).`
+      );
+    } else {
+      showDesktopNotification(
+        'ownCloud upload finished with errors',
+        `${failedCount} of ${totalFiles} file(s) failed.`
+      );
+    }
+  }
+
+  const panel = document.createElement('section');
+  panel.id = 'oc-bulk-uploader';
+
+  panel.innerHTML = `
+    <style>
+      #oc-bulk-uploader {
+        --line:rgba(164,180,210,.14);
+        --text:#edf3ff;
+        --muted:#8e9bb2;
+        position:fixed;
+        right:20px;
+        bottom:20px;
+        width:430px;
+        max-width:calc(100vw - 28px);
+        color:var(--text);
+        background:linear-gradient(145deg,rgba(25,31,45,.98),rgba(13,17,26,.98));
+        border:1px solid rgba(150,177,220,.22);
+        border-radius:18px;
+        box-shadow:0 22px 70px rgba(0,0,0,.55),0 0 35px rgba(71,135,255,.10);
+        font:13px/1.45 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+        z-index:999999;
+        overflow:hidden;
+        backdrop-filter:blur(18px);
+      }
+
+      #oc-bulk-uploader * { box-sizing:border-box; }
+
+      #oc-bulk-uploader.oc-minimized { width:245px; }
+      #oc-bulk-uploader.oc-minimized .oc-content { display:none; }
+
+      .oc-head {
+        display:flex;
+        align-items:center;
+        justify-content:space-between;
+        gap:12px;
+        padding:15px 16px;
+        background:linear-gradient(110deg,rgba(42,65,104,.55),rgba(24,35,53,.28));
+        border-bottom:1px solid var(--line);
+        cursor:grab;
+        user-select:none;
+      }
+
+      .oc-brand { display:flex;align-items:center;gap:11px;min-width:0; }
+
+      .oc-logo {
+        width:35px;height:35px;border-radius:11px;
+        display:grid;place-items:center;color:#07151c;
+        font-size:17px;font-weight:900;
+        background:linear-gradient(135deg,#7cb7ff,#53e4cf);
+      }
+
+      .oc-title { font-size:13px;font-weight:750; }
+      .oc-subtitle { color:var(--muted);font-size:10px;margin-top:1px; }
+      .oc-head-actions { display:flex;gap:6px; }
+
+      .oc-icon-btn {
+        width:29px;height:29px;border:1px solid var(--line);
+        border-radius:9px;background:#ffffff08;color:#c9d7ef;
+        cursor:pointer;font-size:15px;
+      }
+
+      .oc-content {
+        padding:15px;display:flex;flex-direction:column;gap:13px;
+      }
+
+      .oc-field label,.oc-section-label {
+        display:block;color:var(--muted);font-size:10px;
+        font-weight:750;letter-spacing:.8px;text-transform:uppercase;
+        margin:0 0 6px;
+      }
+
+      .oc-input {
+        width:100%;border:1px solid var(--line);border-radius:10px;
+        padding:10px 11px;background:#0b0f17;color:var(--text);
+        outline:none;font:12px inherit;
+      }
+
+      .oc-input:focus {
+        border-color:#67a6ff99;box-shadow:0 0 0 3px #67a6ff16;
+      }
+
+      .oc-actions {
+        display:grid;
+        grid-template-columns:1fr 1fr 1.2fr 42px;
+        gap:7px;
+      }
+
+      .oc-btn {
+        border:1px solid var(--line);border-radius:10px;
+        padding:10px 7px;color:var(--text);background:#ffffff0a;
+        font:650 10px inherit;cursor:pointer;
+      }
+
+      .oc-btn:hover:not(:disabled) { background:#ffffff18; }
+      .oc-btn:disabled { opacity:.38;cursor:not-allowed; }
+
+      .oc-primary {
+        color:#071521;border:0;
+        background:linear-gradient(110deg,#80baff,#58e1cf);
+      }
+
+      .oc-cancel {
+        color:#ffb5c0;border-color:#ff71853d;background:#ff718510;
+      }
+
+      .oc-progress-card {
+        border:1px solid var(--line);border-radius:13px;
+        padding:12px;background:linear-gradient(145deg,#ffffff08,#ffffff03);
+      }
+
+      .oc-progress-top {
+        display:flex;align-items:center;justify-content:space-between;
+        gap:8px;margin-bottom:10px;
+      }
+
+      .oc-status {
+        display:flex;align-items:center;gap:7px;
+        color:#c8d7ee;font-size:11px;font-weight:650;
+      }
+
+      .oc-status-dot {
+        width:7px;height:7px;border-radius:50%;background:#718096;
+      }
+
+      .oc-status-dot.active { background:#51e0d0; }
+      .oc-status-dot.done { background:#50dfa0; }
+      .oc-status-dot.error { background:#ff7185; }
+
+      .oc-percent {
+        font-size:20px;font-weight:800;
+        font-variant-numeric:tabular-nums;
+      }
+
+      .oc-track {
+        height:11px;border-radius:20px;background:#080c13;
+        overflow:hidden;border:1px solid #ffffff0d;
+      }
+
+      .oc-bar {
+        height:100%;width:0%;border-radius:20px;
+        background:linear-gradient(90deg,#548bff,#4edbc9,#65e6a5);
+        transition:width .2s ease;
+      }
+
+      .oc-progress-bottom {
+        display:flex;justify-content:space-between;gap:8px;
+        margin-top:8px;color:var(--muted);font-size:10px;
+      }
+
+      .oc-current {
+        margin-top:10px;padding:8px 9px;border-radius:8px;
+        background:#080c137a;color:#aebbd0;font-size:10px;
+        white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+      }
+
+      .oc-active-wrap,.oc-failed-wrap {
+        border:1px solid var(--line);border-radius:12px;
+        padding:10px;background:#ffffff04;
+      }
+
+      .oc-active-head,.oc-failed-head {
+        display:flex;align-items:center;justify-content:space-between;
+        gap:8px;margin-bottom:8px;
+      }
+
+      .oc-active-title {
+        color:#cbd8ed;font-size:10px;font-weight:750;
+        letter-spacing:.7px;text-transform:uppercase;
+      }
+
+      .oc-active-count { color:var(--muted);font-size:9px; }
+
+      .oc-active-list,.oc-failed-list {
+        display:flex;flex-direction:column;gap:8px;
+      }
+
+      .oc-active-row,.oc-failed-row {
+        min-width:0;padding:7px 8px;border-radius:9px;
+        background:#080c137a;border:1px solid #ffffff08;
+      }
+
+      .oc-active-meta {
+        display:flex;justify-content:space-between;align-items:center;
+        gap:8px;margin-bottom:6px;
+      }
+
+      .oc-active-name,.oc-failed-name {
+        color:#b9c8df;font-size:10px;white-space:nowrap;
+        overflow:hidden;text-overflow:ellipsis;min-width:0;
+      }
+
+      .oc-active-pct {
+        color:#8fded5;font-size:10px;font-weight:750;flex:none;
+      }
+
+      .oc-active-track {
+        height:5px;border-radius:20px;background:#ffffff12;overflow:hidden;
+      }
+
+      .oc-active-bar {
+        height:100%;width:0%;border-radius:20px;
+        background:linear-gradient(90deg,#548bff,#4edbc9,#65e6a5);
+        transition:width .12s linear;
+      }
+
+      .oc-active-empty {
+        color:#718098;font-size:10px;text-align:center;padding:8px 0;
+      }
+
+      .oc-failed-row {
+        display:flex;align-items:center;justify-content:space-between;gap:8px;
+      }
+
+      .oc-failed-info { min-width:0;flex:1; }
+      .oc-failed-name { display:block;color:#ffb1bd; }
+
+      .oc-failed-error {
+        display:block;color:#8190a7;font-size:9px;
+        white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;
+      }
+
+      .oc-retry-one {
+        flex:none;border:1px solid #58d9b65c;border-radius:8px;
+        padding:6px 9px;background:#50dfa015;color:#8ce6bd;
+        font-size:10px;font-weight:700;cursor:pointer;
+      }
+
+      .oc-retry-one:disabled { opacity:.4;cursor:not-allowed; }
+
+      .oc-stats { display:grid;grid-template-columns:repeat(3,1fr);gap:7px; }
+
+      .oc-stat {
+        padding:9px;border:1px solid var(--line);
+        border-radius:10px;background:#ffffff05;min-width:0;
+      }
+
+      .oc-stat-value {
+        font-size:13px;font-weight:750;
+        white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+      }
+
+      .oc-stat-label {
+        color:var(--muted);font-size:9px;text-transform:uppercase;
+        letter-spacing:.6px;margin-top:2px;
+      }
+
+      .oc-log-head {
+        display:flex;align-items:center;justify-content:space-between;
+        margin-bottom:6px;
+      }
+
+      .oc-clear {
+        border:0;background:none;color:#8291aa;
+        font-size:10px;cursor:pointer;
+      }
+
+      .oc-log {
+        height:105px;overflow:auto;border:1px solid var(--line);
+        border-radius:10px;background:#080c13;padding:8px 9px;
+        font:10px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;
+      }
+
+      .oc-log-line { color:#9fb0c9;overflow-wrap:anywhere; }
+      .oc-log-line.ok { color:#6fe0a9; }
+      .oc-log-line.err { color:#ff8999; }
+      .oc-log-line.info { color:#9fc5ff; }
+
+      .oc-foot {
+        display:flex;justify-content:space-between;
+        color:#65738a;font-size:9px;
+      }
+
+      @media (max-width:500px) {
+        .oc-actions { grid-template-columns:1fr 1fr; }
+      }
+    </style>
+
+    <header class="oc-head" id="oc-drag-handle">
+      <div class="oc-brand">
+        <div class="oc-logo">↥</div>
+        <div>
+          <div class="oc-title">Bulk Folder & File Uploader</div>
+          <div class="oc-subtitle">ownCloud · WebDAV transfer</div>
+        </div>
+      </div>
+      <div class="oc-head-actions">
+        <button class="oc-icon-btn" id="oc-minimize" type="button">—</button>
+        <button class="oc-icon-btn" id="oc-close" type="button">×</button>
+      </div>
+    </header>
+
+    <div class="oc-content">
+      <div class="oc-field">
+        <label for="oc-remote-dir">Destination folder</label>
+        <input class="oc-input" id="oc-remote-dir" type="text"
+          spellcheck="false"
+          placeholder="Paste folder path or complete ownCloud link">
+      </div>
+
+      <div class="oc-actions">
+        <button class="oc-btn" id="oc-pick-folder" type="button">＋ Folder</button>
+        <button class="oc-btn" id="oc-pick-file" type="button">＋ One file</button>
+        <button class="oc-btn oc-primary" id="oc-start" type="button" disabled>Start upload</button>
+        <button class="oc-btn oc-cancel" id="oc-cancel" type="button" disabled title="Cancel">Ⅱ</button>
+      </div>
+
+      <input id="oc-folder-input" type="file" webkitdirectory directory multiple hidden>
+      <input id="oc-file-input" type="file" hidden>
+
+      <div class="oc-progress-card">
+        <div class="oc-progress-top">
+          <div class="oc-status">
+            <span class="oc-status-dot" id="oc-dot"></span>
+            <span id="oc-status">Waiting for files</span>
+          </div>
+          <div class="oc-percent" id="oc-percent">0%</div>
+        </div>
+        <div class="oc-track"><div class="oc-bar" id="oc-bar"></div></div>
+        <div class="oc-progress-bottom">
+          <span id="oc-file-count">0 / 0 files</span>
+          <span id="oc-size-count">0 B / 0 B</span>
+        </div>
+        <div class="oc-current" id="oc-current">Choose a folder or one file.</div>
+      </div>
+
+      <div class="oc-active-wrap">
+        <div class="oc-active-head">
+          <span class="oc-active-title">Live parallel uploads</span>
+          <span class="oc-active-count" id="oc-active-count">0 / 3 running</span>
+        </div>
+        <div class="oc-active-list" id="oc-active-list">
+          <div class="oc-active-empty">Waiting for upload workers…</div>
+        </div>
+      </div>
+
+      <div class="oc-failed-wrap" id="oc-failed-wrap" style="display:none">
+        <div class="oc-failed-head">
+          <span class="oc-active-title">Files needing attention</span>
+          <span class="oc-active-count" id="oc-failed-count">0 failed</span>
+        </div>
+        <div class="oc-failed-list" id="oc-failed-list"></div>
+      </div>
+
+      <div class="oc-stats">
+        <div class="oc-stat">
+          <div class="oc-stat-value" id="oc-speed">0 B/s</div>
+          <div class="oc-stat-label">Transfer speed</div>
+        </div>
+        <div class="oc-stat">
+          <div class="oc-stat-value" id="oc-eta">—</div>
+          <div class="oc-stat-label">Time remaining</div>
+        </div>
+        <div class="oc-stat">
+          <div class="oc-stat-value" id="oc-failed">0</div>
+          <div class="oc-stat-label">Failed files</div>
+        </div>
+      </div>
+
+      <div>
+        <div class="oc-log-head">
+          <span class="oc-section-label" style="margin:0">Activity log</span>
+          <button class="oc-clear" id="oc-clear" type="button">Clear log</button>
+        </div>
+        <div class="oc-log" id="oc-log" aria-live="polite"></div>
+      </div>
+
+      <div class="oc-foot">
+        <span>3 parallel uploads · automatic retries</span>
+        <span id="oc-selected-size">No files selected</span>
+      </div>
+    </div>
+  `;
+
+  document.body.appendChild(panel);
+
+  const $ = selector => panel.querySelector(selector);
+
+  const el = {
+    remote: $('#oc-remote-dir'),
+    folderInput: $('#oc-folder-input'),
+    fileInput: $('#oc-file-input'),
+    pickFolder: $('#oc-pick-folder'),
+    pickFile: $('#oc-pick-file'),
+    start: $('#oc-start'),
+    cancel: $('#oc-cancel'),
+    bar: $('#oc-bar'),
+    percent: $('#oc-percent'),
+    fileCount: $('#oc-file-count'),
+    sizeCount: $('#oc-size-count'),
+    speed: $('#oc-speed'),
+    eta: $('#oc-eta'),
+    failed: $('#oc-failed'),
+    current: $('#oc-current'),
+    status: $('#oc-status'),
+    dot: $('#oc-dot'),
+    log: $('#oc-log'),
+    selectedSize: $('#oc-selected-size'),
+    activeList: $('#oc-active-list'),
+    activeCount: $('#oc-active-count'),
+    failedWrap: $('#oc-failed-wrap'),
+    failedList: $('#oc-failed-list'),
+    failedCount: $('#oc-failed-count')
+  };
+
+  el.remote.value = detectCurrentDir();
+
+  let files = [];
+  let running = false;
+  let cancelRequested = false;
+  let activeXhrs = new Set();
+  let runToken = 0;
+
+  const failedItems = new Map();
+  const originalPageTitle = document.title;
+
+  function updatePageTitle(label) {
+    document.title = label ? `${label} · ${originalPageTitle}` : originalPageTitle;
+  }
+
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, char => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;'
+    }[char]));
+  }
+
+  function log(message, type = 'info') {
+    const line = document.createElement('div');
+    line.className = `oc-log-line ${type}`;
+    line.textContent = `${new Date().toLocaleTimeString()}  ${message}`;
+    el.log.appendChild(line);
+
+    while (el.log.children.length > 150) el.log.firstChild.remove();
+    el.log.scrollTop = el.log.scrollHeight;
+  }
+
+  function setStatus(label, state = '') {
+    el.status.textContent = label;
+    el.dot.className = `oc-status-dot ${state}`;
+  }
+
+  function setProgress(doneBytes, totalBytes, doneFiles, totalFiles) {
+    const pct = totalBytes > 0
+      ? Math.min(100, doneBytes / totalBytes * 100)
+      : (totalFiles ? doneFiles / totalFiles * 100 : 0);
+
+    el.bar.style.width = `${pct}%`;
+    el.percent.textContent = `${pct.toFixed(1)}%`;
+    el.fileCount.textContent = `${doneFiles} / ${totalFiles} files`;
+    el.sizeCount.textContent = `${formatBytes(doneBytes)} / ${formatBytes(totalBytes)}`;
+  }
+
+  function renderActiveUploads(slots) {
+    const active = slots.filter(Boolean);
+    el.activeCount.textContent = `${active.length} / ${CONCURRENCY} running`;
+
+    if (!active.length) {
+      el.activeList.innerHTML =
+        '<div class="oc-active-empty">No files are uploading right now.</div>';
+      return;
+    }
+
+    el.activeList.innerHTML = slots.map((item, index) => {
+      if (!item) return '';
+
+      const pct = item.size ? Math.min(100, item.loaded / item.size * 100) : 100;
+
+      return `
+        <div class="oc-active-row">
+          <div class="oc-active-meta">
+            <span class="oc-active-name" title="${escapeHtml(item.name)}">
+              #${index + 1} · ${escapeHtml(item.name)}
+            </span>
+            <span class="oc-active-pct">${pct.toFixed(1)}%</span>
+          </div>
+          <div class="oc-active-track">
+            <div class="oc-active-bar" style="width:${pct}%"></div>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function renderFailedItems() {
+    el.failedWrap.style.display = failedItems.size ? '' : 'none';
+    el.failedCount.textContent = `${failedItems.size} failed`;
+    el.failed.textContent = String(failedItems.size);
+
+    el.failedList.innerHTML = Array.from(failedItems.entries())
+      .map(([index, item]) => `
+        <div class="oc-failed-row">
+          <div class="oc-failed-info">
+            <span class="oc-failed-name" title="${escapeHtml(item.relative)}">
+              ${escapeHtml(item.relative)}
+            </span>
+            <span class="oc-failed-error" title="${escapeHtml(item.error)}">
+              ${escapeHtml(item.error)}
+            </span>
+          </div>
+          <button class="oc-retry-one" type="button"
+            data-retry-index="${index}" ${running ? 'disabled' : ''}>
+            ↻ Retry
+          </button>
+        </div>
+      `).join('');
+  }
+
+  function xhrPut(url, file, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      activeXhrs.add(xhr);
+
+      xhr.open('PUT', url, true);
+      xhr.withCredentials = true;
+
+      xhr.setRequestHeader(
+        'X-OC-Mtime',
+        String(Math.max(0, Math.floor((file.lastModified || Date.now()) / 1000)))
+      );
+
+      xhr.upload.onprogress = event => {
+        if (event.lengthComputable) onProgress(event.loaded);
+      };
+
+      xhr.onload = () => {
+        activeXhrs.delete(xhr);
+        if (xhr.status >= 200 && xhr.status < 300) resolve();
+        else reject(new Error(`PUT failed (HTTP ${xhr.status})`));
+      };
+
+      xhr.onerror = () => {
+        activeXhrs.delete(xhr);
+        reject(new Error('Network error during upload'));
+      };
+
+      xhr.onabort = () => {
+        activeXhrs.delete(xhr);
+        reject(new Error('Upload cancelled'));
+      };
+
+      xhr.ontimeout = () => {
+        activeXhrs.delete(xhr);
+        reject(new Error('Upload timed out'));
+      };
+
+      xhr.timeout = 0;
+      xhr.send(file);
+    });
+  }
+
+  async function makeCollection(url) {
+    const response = await fetch(url, {
+      method: 'MKCOL',
+      credentials: 'include'
+    });
+
+    if (response.status === 201 || response.status === 405) return;
+
+    if (response.status === 409) {
+      throw new Error('Parent folder does not exist or permission denied (HTTP 409)');
+    }
+
+    throw new Error(`Could not create folder (HTTP ${response.status})`);
+  }
+
+  async function ensureRemoteDir(base, dir, dirPromises, token) {
+    const parts = dir.split('/').filter(Boolean);
+    let path = '';
+
+    for (const part of parts) {
+      path = path ? `${path}/${part}` : part;
+
+      if (!dirPromises.has(path)) {
+        const currentPath = path;
+
+        dirPromises.set(path, (async () => {
+          for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+            if (cancelRequested || token !== runToken) {
+              throw new Error('Upload cancelled');
+            }
+
+            try {
+              await makeCollection(`${base}/${encodePath(currentPath)}`);
+              return;
+            } catch (error) {
+              if (attempt === MAX_RETRIES) throw error;
+              await sleep(RETRY_DELAY * attempt);
+            }
+          }
+        })());
+      }
+
+      await dirPromises.get(path);
+    }
+  }
+
+  async function uploadWithRetry(base, file, destination, onProgress, token) {
+    const url = `${base}/${encodePath(destination)}`;
+    let lastError;
+
+    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+      if (cancelRequested || token !== runToken) {
+        throw new Error('Upload cancelled');
+      }
+
+      try {
+        await xhrPut(url, file, onProgress);
+        return;
+      } catch (error) {
+        lastError = error;
+
+        if (error.message === 'Upload cancelled' || cancelRequested) {
+          throw new Error('Upload cancelled');
+        }
+
+        if (attempt < MAX_RETRIES) {
+          log(`Retry ${attempt + 1}/${MAX_RETRIES}: ${file.name}`, 'info');
+          await sleep(RETRY_DELAY * attempt);
+        }
+      }
+    }
+
+    throw lastError || new Error('Upload failed');
+  }
+
+  // Common handler for selecting either a folder or one individual file.
+  function loadSelectedFiles(fileList, selectionType) {
+    if (running) return;
+
+    files = Array.from(fileList || [])
+      .filter(file => file.name !== '.DS_Store');
+
+    failedItems.clear();
+    el.log.replaceChildren();
+    renderFailedItems();
+
+    const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
+
+    setProgress(0, totalBytes, 0, files.length);
+    el.speed.textContent = '0 B/s';
+    el.eta.textContent = '—';
+    el.failed.textContent = '0';
+
+    el.selectedSize.textContent = files.length
+      ? formatBytes(totalBytes)
+      : 'No files selected';
+
+    el.start.disabled = !files.length;
+
+    if (!files.length) {
+      el.current.textContent = 'No files found. Please select again.';
+      setStatus('No files found', 'error');
+      return;
+    }
+
+    if (selectionType === 'single') {
+      el.current.textContent = `${files[0].name} · Individual file ready`;
+      log(`Selected one file · ${files[0].name} · ${formatBytes(totalBytes)}`, 'ok');
+    } else {
+      const folderName = (files[0].webkitRelativePath || files[0].name).split('/')[0];
+      el.current.textContent = `${folderName} · ${files.length} files ready`;
+      log(`Selected folder · ${files.length} files · ${formatBytes(totalBytes)}`, 'ok');
+    }
+
+    setStatus('Ready to upload');
+  }
+
+  // Folder selection.
+  el.pickFolder.addEventListener('click', () => el.folderInput.click());
+
+  el.folderInput.addEventListener('change', () => {
+    loadSelectedFiles(el.folderInput.files, 'folder');
+  });
+
+  // Individual file selection.
+  el.pickFile.addEventListener('click', () => el.fileInput.click());
+
+  el.fileInput.addEventListener('change', () => {
+    loadSelectedFiles(el.fileInput.files, 'single');
+  });
+
+  // Cancel current upload.
+  el.cancel.addEventListener('click', () => {
+    if (!running) return;
+
+    cancelRequested = true;
+    el.cancel.disabled = true;
+
+    activeXhrs.forEach(xhr => xhr.abort());
+
+    setStatus('Cancelling…', 'error');
+    el.current.textContent = 'Stopping active transfers…';
+    log('Cancellation requested.', 'err');
+  });
+
+  // Start upload of selected folder or individual file.
+  el.start.addEventListener('click', async () => {
+    if (!files.length || running) return;
+
+    let prefix;
+
+    try {
+      prefix = normalizeDestinationInput(el.remote.value);
+      el.remote.value = prefix;
+    } catch (error) {
+      log(error.message, 'err');
+      setStatus('Invalid destination', 'error');
+      return;
+    }
+
+    running = true;
+    cancelRequested = false;
+
+    // Ask for notification permission before uploading.
+    await prepareNotifications();
+
+    const token = ++runToken;
+    const base = detectWebdavBase();
+    const totalFiles = files.length;
+    const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
+
+    const dirPromises = new Map();
+    const fileProgress = new Map();
+    const activeSlots = Array(CONCURRENCY).fill(null);
+
+    const startedAt = performance.now();
+
+    let cursor = 0;
+    let completedFiles = 0;
+    let completedBytes = 0;
+    let failed = 0;
+    let lastSpeedBytes = 0;
+    let lastSpeedTime = startedAt;
+    let currentSpeed = 0;
+
+    el.pickFolder.disabled = true;
+    el.pickFile.disabled = true;
+    el.start.disabled = true;
+    el.cancel.disabled = false;
+    el.remote.disabled = true;
+
+    setStatus('Uploading files', 'active');
+    log(`Upload started · ${totalFiles} file(s) · ${CONCURRENCY} parallel workers`, 'info');
+
+    const refresh = () => {
+      const inFlightBytes = Array.from(fileProgress.values())
+        .reduce((sum, value) => sum + value, 0);
+
+      const visibleBytes = Math.min(totalBytes, completedBytes + inFlightBytes);
+      const now = performance.now();
+      const elapsed = Math.max((now - lastSpeedTime) / 1000, .001);
+
+      if (elapsed >= .6) {
+        currentSpeed = Math.max(0, (visibleBytes - lastSpeedBytes) / elapsed);
+        lastSpeedBytes = visibleBytes;
+        lastSpeedTime = now;
+      }
+
+      setProgress(visibleBytes, totalBytes, completedFiles, totalFiles);
+
+      el.speed.textContent = `${formatBytes(currentSpeed)}/s`;
+
+      const remaining = Math.max(0, totalBytes - visibleBytes);
+      el.eta.textContent = currentSpeed > 0 ? formatTime(remaining / currentSpeed) : '—';
+
+      const pct = totalBytes > 0
+        ? Math.min(100, visibleBytes / totalBytes * 100)
+        : (totalFiles ? completedFiles / totalFiles * 100 : 0);
+
+      updatePageTitle(`↑ ${pct.toFixed(0)}% · ${completedFiles}/${totalFiles}`);
+      renderActiveUploads(activeSlots);
+      renderFailedItems();
+    };
+
+    const workers = Array.from(
+      { length: Math.min(CONCURRENCY, totalFiles) },
+      async (_, workerIndex) => {
+        while (!cancelRequested && token === runToken) {
+          const index = cursor++;
+          if (index >= totalFiles) return;
+
+          const file = files[index];
+
+          const relative = (file.webkitRelativePath || file.name).replace(/^\/+/, '');
+
+          const destination = prefix
+            ? `${prefix}/${relative}`
+            : relative;
+
+          const slash = destination.lastIndexOf('/');
+          const directory = slash > 0 ? destination.slice(0, slash) : '';
+
+          fileProgress.set(index, 0);
+
+          activeSlots[workerIndex] = {
+            name: relative,
+            size: file.size,
+            loaded: 0
+          };
+
+          el.current.textContent = `Uploading · ${relative}`;
+          refresh();
+
+          try {
+            if (directory) {
+              await ensureRemoteDir(base, directory, dirPromises, token);
+            }
+
+            await uploadWithRetry(
+              base,
+              file,
+              destination,
+              loaded => {
+                const safeLoaded = Math.min(file.size, loaded);
+                fileProgress.set(index, safeLoaded);
+
+                if (activeSlots[workerIndex]) {
+                  activeSlots[workerIndex].loaded = safeLoaded;
+                }
+
+                refresh();
+              },
+              token
+            );
+
+            fileProgress.delete(index);
+            activeSlots[workerIndex] = null;
+            failedItems.delete(index);
+
+            completedFiles++;
+            completedBytes += file.size;
+
+            log(`Uploaded · ${relative}`, 'ok');
+
+          } catch (error) {
+            fileProgress.delete(index);
+            activeSlots[workerIndex] = null;
+
+            if (error.message === 'Upload cancelled' || cancelRequested) {
+              refresh();
+              return;
+            }
+
+            completedFiles++;
+            failed++;
+
+            failedItems.set(index, {
+              file,
+              relative,
+              destination,
+              error: error.message
+            });
+
+            log(`Failed · ${relative} — ${error.message}`, 'err');
+          }
+
+          refresh();
+        }
+      }
+    );
+
+    try {
+      await Promise.all(workers);
+
+      activeSlots.fill(null);
+      renderActiveUploads(activeSlots);
+
+      if (cancelRequested) {
+        setStatus('Upload cancelled', 'error');
+        updatePageTitle(`Ⅱ Cancelled · ${completedFiles}/${totalFiles}`);
+        el.current.textContent = `Stopped · ${completedFiles} of ${totalFiles} files processed`;
+        log('Upload stopped by user.', 'err');
+
+      } else if (failedItems.size === 0) {
+        setProgress(totalBytes, totalBytes, totalFiles, totalFiles);
+        el.eta.textContent = '0s';
+
+        setStatus('Upload complete', 'done');
+        updatePageTitle(`✓ Upload complete · ${totalFiles} files`);
+
+        el.current.textContent = `All ${totalFiles} file(s) uploaded successfully.`;
+        log(`Complete · ${totalFiles} files · ${formatBytes(totalBytes)}`, 'ok');
+
+        finishNotification(true, totalFiles, 0);
+
+      } else {
+        setStatus('Completed with errors', 'error');
+        updatePageTitle(`⚠ ${failedItems.size} failed · ${totalFiles - failedItems.size}/${totalFiles}`);
+
+        el.current.textContent = `${totalFiles - failedItems.size} uploaded · ${failedItems.size} failed`;
+        log(`Finished with ${failedItems.size} failed file(s).`, 'err');
+
+        finishNotification(false, totalFiles, failedItems.size);
+      }
+
+    } finally {
+      running = false;
+      activeXhrs.clear();
+
+      el.pickFolder.disabled = false;
+      el.pickFile.disabled = false;
+      el.start.disabled = !files.length;
+      el.cancel.disabled = true;
+      el.remote.disabled = false;
+
+      renderFailedItems();
+    }
+  });
+
+  // Retry one failed file without re-uploading successful files.
+  el.failedList.addEventListener('click', async event => {
+    const button = event.target.closest('[data-retry-index]');
+    if (!button || running) return;
+
+    const index = Number(button.dataset.retryIndex);
+    const item = failedItems.get(index);
+    if (!item) return;
+
+    try {
+      normalizeDestinationInput(el.remote.value);
+    } catch (error) {
+      log(error.message, 'err');
+      return;
+    }
+
+    running = true;
+    cancelRequested = false;
+
+    const token = ++runToken;
+    const base = detectWebdavBase();
+
+    const slash = item.destination.lastIndexOf('/');
+    const directory = slash > 0 ? item.destination.slice(0, slash) : '';
+
+    const dirPromises = new Map();
+    const slots = Array(CONCURRENCY).fill(null);
+
+    let loaded = 0;
+    let speed = 0;
+    let lastBytes = 0;
+    let lastTime = performance.now();
+
+    el.pickFolder.disabled = true;
+    el.pickFile.disabled = true;
+    el.start.disabled = true;
+    el.cancel.disabled = false;
+    el.remote.disabled = true;
+
+    setStatus('Retrying failed file', 'active');
+    el.current.textContent = `Retrying · ${item.relative}`;
+
+    slots[0] = { name: item.relative, size: item.file.size, loaded: 0 };
+
+    log(`Retrying · ${item.relative}`, 'info');
+    renderActiveUploads(slots);
+    renderFailedItems();
+
+    try {
+      if (directory) {
+        await ensureRemoteDir(base, directory, dirPromises, token);
+      }
+
+      await uploadWithRetry(
+        base,
+        item.file,
+        item.destination,
+        amount => {
+          loaded = Math.min(item.file.size, amount);
+          slots[0].loaded = loaded;
+
+          const now = performance.now();
+          const elapsed = (now - lastTime) / 1000;
+
+          if (elapsed >= .6) {
+            speed = Math.max(0, (loaded - lastBytes) / elapsed);
+            lastBytes = loaded;
+            lastTime = now;
+          }
+
+          const pct = item.file.size ? loaded / item.file.size * 100 : 100;
+
+          el.bar.style.width = `${pct}%`;
+          el.percent.textContent = `${pct.toFixed(1)}%`;
+          el.fileCount.textContent = 'Retrying 1 file';
+          el.sizeCount.textContent = `${formatBytes(loaded)} / ${formatBytes(item.file.size)}`;
+          el.speed.textContent = `${formatBytes(speed)}/s`;
+          el.eta.textContent = speed > 0 ? formatTime((item.file.size - loaded) / speed) : '—';
+
+          updatePageTitle(`↻ ${pct.toFixed(0)}% · retrying`);
+          renderActiveUploads(slots);
+        },
+        token
+      );
+
+      failedItems.delete(index);
+      renderFailedItems();
+
+      setStatus('Retry successful', 'done');
+
+      el.bar.style.width = '100%';
+      el.percent.textContent = '100%';
+      el.fileCount.textContent = '1 / 1 file retried';
+      el.sizeCount.textContent = `${formatBytes(item.file.size)} / ${formatBytes(item.file.size)}`;
+      el.eta.textContent = '0s';
+
+      el.current.textContent = `Retry successful · ${item.relative}`;
+
+      updatePageTitle(`✓ Retry complete · ${failedItems.size} failed`);
+      log(`Retry successful · ${item.relative}`, 'ok');
+
+      if (failedItems.size === 0) {
+        showDesktopNotification(
+          'ownCloud upload complete',
+          'All selected files have now uploaded successfully.'
+        );
+      }
+
+    } catch (error) {
+      if (error.message === 'Upload cancelled' || cancelRequested) {
+        setStatus('Retry cancelled', 'error');
+        updatePageTitle('Ⅱ Retry cancelled');
+        log(`Retry cancelled · ${item.relative}`, 'err');
+      } else {
+        item.error = error.message;
+        failedItems.set(index, item);
+
+        setStatus('Retry failed', 'error');
+        updatePageTitle(`⚠ ${failedItems.size} failed`);
+
+        log(`Retry failed · ${item.relative} — ${error.message}`, 'err');
+      }
+
+      renderFailedItems();
+
+    } finally {
+      slots.fill(null);
+      renderActiveUploads(slots);
+
+      running = false;
+      activeXhrs.clear();
+
+      el.pickFolder.disabled = false;
+      el.pickFile.disabled = false;
+      el.start.disabled = !files.length;
+      el.cancel.disabled = true;
+      el.remote.disabled = false;
+
+      renderFailedItems();
+    }
+  });
+
+  $('#oc-clear').addEventListener('click', () => {
+    el.log.replaceChildren();
+  });
+
+  $('#oc-minimize').addEventListener('click', () => {
+    panel.classList.toggle('oc-minimized');
+    $('#oc-minimize').textContent = panel.classList.contains('oc-minimized') ? '□' : '—';
+  });
+
+  $('#oc-close').addEventListener('click', () => {
+    if (running) {
+      log('Cancel the active upload before closing the panel.', 'err');
+      return;
+    }
+
+    panel.remove();
+  });
+
+  // Drag panel using its header.
+  const handle = $('#oc-drag-handle');
+  let drag = null;
+
+  handle.addEventListener('pointerdown', event => {
+    if (event.target.closest('button')) return;
+
+    const rect = panel.getBoundingClientRect();
+
+    drag = {
+      x: event.clientX,
+      y: event.clientY,
+      left: rect.left,
+      top: rect.top
+    };
+
+    handle.setPointerCapture(event.pointerId);
+  });
+
+  handle.addEventListener('pointermove', event => {
+    if (!drag) return;
+
+    const left = Math.max(
+      0,
+      Math.min(window.innerWidth - panel.offsetWidth, drag.left + event.clientX - drag.x)
+    );
+
+    const top = Math.max(
+      0,
+      Math.min(window.innerHeight - 55, drag.top + event.clientY - drag.y)
+    );
+
+    panel.style.left = `${left}px`;
+    panel.style.top = `${top}px`;
+    panel.style.right = 'auto';
+    panel.style.bottom = 'auto';
+  });
+
+  handle.addEventListener('pointerup', () => { drag = null; });
+  handle.addEventListener('pointercancel', () => { drag = null; });
+
+  log('Uploader ready. Choose a folder or one file.', 'info');
+})();
